@@ -1,24 +1,24 @@
-/* DoloOS v0.2 — kernel.c
+/* DoloOS v0.3 — kernel.c
  *
- * What v0.1 had: VGA printing + serial printing, then halt.
- * What v0.2 adds:
+ * What v0.2 had: VGA + serial printing, IDT + PIC, PS/2 keyboard
+ * driver, the `dolo> ` shell (help/about/ver/mem/clear), and a
+ * page-frame allocator over the first 2 MB.
+ * What v0.3 adds:
  *
- *   - Interrupts: an Interrupt Descriptor Table (IDT) and a remap
- *     of the 8259 PIC, so hardware can interrupt the CPU. IRQ1
- *     (the PS/2 keyboard) lands on vector 33.
- *   - A keyboard driver: the IRQ1 handler reads scancodes from
- *     port 0x60, turns them into ASCII with a US-layout table
- *     (Shift and Caps Lock work, Backspace and Enter work) and
- *     drops the characters into a small ring buffer.
- *   - A shell: a "dolo> " prompt that reads lines from the ring
- *     buffer and runs commands — help, about, ver, mem, clear.
- *   - Memory management, started: a page-frame allocator. It
- *     hands out 4 KB pages from the free memory between the end
- *     of the kernel and the top of the 2 MB identity map (which
- *     boot.S sets up) and tracks them with a bitmap. The `mem`
- *     command shows how many pages are free. No heap (malloc)
- *     yet — that's v0.3, along with the 16 MB map (see the
- *     "Known issue" in README.md for why the map is still 2 MB).
+ *   - The 16 MB identity map (boot.S): the triple fault is fixed,
+ *     and the page-frame allocator now owns the free memory up
+ *     to 16 MB — about 3,900 pages instead of 245.
+ *   - A heap: kmalloc()/kfree() for the kernel, built on the
+ *     page-frame allocator (free-list, split + coalesce, one
+ *     4 KB page per arena chunk, max 4,080 bytes per call).
+ *     `mem` shows heap usage; `heaptest` exercises it.
+ *   - A clock: the PIT timer (IRQ0, ~100 ticks/second) and an
+ *     `uptime` command that reports seconds and ticks.
+ *   - Shell: `echo` (prints its arguments) plus argument
+ *     parsing, so commands can take words after the name.
+ *   - Boot self-tests for the map (write/read the top page of
+ *     the 16 MB region) and the heap, on top of the v0.2
+ *     page-frame self-test.
  *
  * The interrupt handler itself does almost nothing: it only reads
  * the scancode and enqueues a character. All the real work
@@ -30,7 +30,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define DOLOOS_VERSION "0.2"
+#define DOLOOS_VERSION "0.3"
 
 /* ---------- tiny helpers for talking to hardware ports ---------- */
 
@@ -204,6 +204,7 @@ struct idt_ptr {
 static struct idt_entry idt[256];
 static struct idt_ptr idt_p;
 
+extern void irq0_stub(void);
 extern void irq1_stub(void);
 extern void isr_ignore(void);
 
@@ -222,6 +223,7 @@ static void idt_init(void) {
     for (int i = 0; i < 256; i++) {
         idt_set_gate(i, isr_ignore);
     }
+    idt_set_gate(32, irq0_stub);   /* IRQ0 = PIT timer */
     idt_set_gate(33, irq1_stub);   /* IRQ1 = PS/2 keyboard */
     idt_p.limit = sizeof(idt) - 1;
     idt_p.base  = (uint64_t)&idt;
@@ -241,9 +243,10 @@ static void pic_remap(void) {
     /* ICW4: 8086/88 mode */
     outb(0x21, 0x01);
     outb(0xA1, 0x01);
-    /* masks: only IRQ1 (keyboard) unmasked on the master;
-     * everything masked on the slave (we use no slave IRQs). */
-    outb(0x21, 0xFD);
+    /* masks: IRQ0 (PIT timer) and IRQ1 (keyboard) unmasked on
+     * the master; everything masked on the slave (we use no
+     * slave IRQs). */
+    outb(0x21, 0xFC);
     outb(0xA1, 0xFF);
 }
 
@@ -371,32 +374,58 @@ void keyboard_irq_handler(void) {
     }
 }
 
+/* ---------- the PIT timer (IRQ0) ----------
+ *
+ * The 8254 Programmable Interval Timer is the kernel's clock.
+ * Channel 0 is wired to IRQ0; we program it for mode 3 (square
+ * wave) at ~100 ticks per second (divisor 11932 out of the
+ * 1,193,182 Hz base clock). Every tick, the IRQ0 handler bumps
+ * a counter. The `uptime` command reads it. The handler does
+ * nothing else — the shell reads the counter whenever it wants,
+ * so a tick can never catch the kernel mid-print.
+ *
+ * 100 Hz is a round number, not a promise: the real rate is
+ * 1193182/11932 = 99.998... Hz, so `uptime` is off by about
+ * a second every 14 hours. Good enough for v0.3.
+ */
+
+#define PIT_HZ 100
+static volatile uint64_t pit_ticks = 0;
+
+/* Called from irq0_stub in boot.S. */
+void pit_irq_handler(void) {
+    pit_ticks++;
+}
+
+static void pit_init(void) {
+    /* divisor = 1193182 / 100 = 11932 (0x2E9C), low byte first */
+    uint16_t divisor = 11932;
+    outb(0x43, 0x36);   /* channel 0, low/high bytes, mode 3 */
+    outb(0x40, (uint8_t)(divisor & 0xFF));
+    outb(0x40, (uint8_t)((divisor >> 8) & 0xFF));
+}
+
 /* ---------- memory management: the page-frame allocator ----------
  *
  * The kernel hands out memory in 4 KB pages. The allocator owns
  * the free memory from the end of the kernel image (rounded up
- * to a page boundary) to the top of the 2 MB identity map, and
+ * to a page boundary) to the top of the 16 MB identity map, and
  * tracks each page with one bit in a bitmap: 0 = free, 1 = used.
- * That is roughly 1 MB, a couple of hundred pages — small, but a
- * real allocator. It is small because boot.S only maps the first
- * 2 MB right now (the 16 MB map triple-faults; see README.md
- * "Known issue" and the note above the page tables in boot.S).
- * Once the map grows in v0.3, the allocator's end moves with it
- * and this same code hands out the bigger region. No heap yet:
- * nothing in the kernel calls pmm_alloc() to build structures
- * on top of it. That is v0.3's job.
+ * That is roughly 15 MB, about 3,900 pages — a real allocator.
+ * (v0.2 mapped only 2 MB, so the allocator owned ~245 pages;
+ * the 16 MB map is fixed in v0.3 — see boot.S.)
  */
 
 extern char kernel_end[];   /* first address past the kernel, linker.ld */
 
-#define PMM_END    0x200000UL  /* top of the 2 MB identity map */
+#define PMM_END    0x1000000UL  /* top of the 16 MB identity map */
 #define PMM_PAGE   4096
 /* Worst case: the kernel image is tiny, so the free region below
- * 2 MB can never hold more than 512 pages. The bitmap is sized
+ * 16 MB can never hold more than 4096 pages. The bitmap is sized
  * for that; the real count is computed at boot. */
-#define PMM_MAX_PAGES  512
+#define PMM_MAX_PAGES  4096
 
-static uint8_t pmm_bitmap[PMM_MAX_PAGES / 8];   /* 64 bytes, in .bss */
+static uint8_t pmm_bitmap[PMM_MAX_PAGES / 8];   /* 512 bytes, in .bss */
 static uint64_t pmm_start;   /* first allocatable page, set by pmm_init */
 static size_t pmm_pages;     /* how many pages the region holds */
 
@@ -440,6 +469,182 @@ static size_t pmm_free_count(void) {
     return n;
 }
 
+/* ---------- the heap: kmalloc() / kfree() ----------
+ *
+ * A small kernel heap on top of the page-frame allocator. The
+ * heap owns whole 4 KB pages ("arena" chunks). Each chunk is
+ * carved into blocks; every block starts with a header, and the
+ * blocks form one list in address order, so freeing a block can
+ * merge it with its neighbours (coalescing) and the heap never
+ * fragments into slivers it cannot reuse.
+ *
+ * Limits, stated plainly: one call can ask for at most
+ * PMM_PAGE - sizeof(header) = 4,064 bytes — a bigger ask
+ * returns NULL, because a block never spans two pages. A future
+ * version can add multi-page blocks; v0.3 keeps the allocator
+ * simple and correct instead. kmalloc(0) also returns NULL.
+ * The header is 32 bytes, so every payload starts 16-byte
+ * aligned. A bad pointer (wrong magic, or already freed) is
+ * ignored by kfree instead of corrupting the heap.
+ */
+
+#define HEAP_MAGIC 0x48454150u   /* "HEAP" in ASCII */
+#define HEAP_ALIGN 16
+#define HEAP_MAX_ALLOC (PMM_PAGE - sizeof(struct heap_block))
+
+struct heap_block {
+    size_t size;                /* usable bytes after this header */
+    int free;                   /* 1 = on the free list */
+    uint32_t magic;             /* HEAP_MAGIC — catches bad pointers */
+    uint32_t reserved;          /* padding: header is 32 bytes */
+    struct heap_block *next;    /* next block in address order */
+};
+
+static struct heap_block *heap_head = NULL;
+static size_t heap_pages = 0;   /* arena pages the heap owns */
+static size_t heap_allocs = 0;
+static size_t heap_frees = 0;
+
+static void *kmalloc(size_t size) {
+    if (size == 0 || size > HEAP_MAX_ALLOC) {
+        return NULL;
+    }
+    size = (size + HEAP_ALIGN - 1) & ~(size_t)(HEAP_ALIGN - 1);
+
+    for (;;) {
+        /* first fit: the first free block big enough wins */
+        for (struct heap_block *b = heap_head; b; b = b->next) {
+            if (b->free && b->size >= size) {
+                /* split off the leftover if it can hold a
+                 * header plus 16 bytes of payload */
+                if (b->size >= size + sizeof(struct heap_block) + HEAP_ALIGN) {
+                    struct heap_block *rest = (struct heap_block *)
+                        ((char *)(b + 1) + size);
+                    rest->size = b->size - size - sizeof(struct heap_block);
+                    rest->free = 1;
+                    rest->magic = HEAP_MAGIC;
+                    rest->reserved = 0;
+                    rest->next = b->next;
+                    b->size = size;
+                    b->next = rest;
+                }
+                b->free = 0;
+                heap_allocs++;
+                return (void *)(b + 1);
+            }
+        }
+        /* nothing fits — grow the arena by one page and retry */
+        uint64_t page = pmm_alloc();
+        if (!page) {
+            return NULL;   /* out of memory, honestly */
+        }
+        heap_pages++;
+        struct heap_block *b = (struct heap_block *)page;
+        b->size = PMM_PAGE - sizeof(struct heap_block);
+        b->free = 1;
+        b->magic = HEAP_MAGIC;
+        b->reserved = 0;
+        b->next = NULL;
+        /* insert in address order so coalescing works */
+        if (!heap_head || b < heap_head) {
+            b->next = heap_head;
+            heap_head = b;
+        } else {
+            struct heap_block *p = heap_head;
+            while (p->next && p->next < b) {
+                p = p->next;
+            }
+            b->next = p->next;
+            p->next = b;
+        }
+    }
+}
+
+static void kfree(void *ptr) {
+    if (!ptr) {
+        return;
+    }
+    struct heap_block *b = (struct heap_block *)ptr - 1;
+    if (b->magic != HEAP_MAGIC || b->free) {
+        return;   /* not a heap block, or already freed — ignore */
+    }
+    b->free = 1;
+    heap_frees++;
+    /* merge with the next block if it is free and adjacent */
+    if (b->next && b->next->free &&
+        (char *)b->next == (char *)(b + 1) + b->size) {
+        b->size += sizeof(struct heap_block) + b->next->size;
+        b->next = b->next->next;
+    }
+    /* merge with the previous block if it is free and adjacent */
+    struct heap_block *prev = NULL;
+    for (struct heap_block *p = heap_head; p && p != b; p = p->next) {
+        prev = p;
+    }
+    if (prev && prev->free &&
+        (char *)b == (char *)(prev + 1) + prev->size) {
+        prev->size += sizeof(struct heap_block) + b->size;
+        prev->next = b->next;
+    }
+}
+
+/* Walk the list and add up what the heap holds. Used and total
+ * count the header too; blocks counts every block, free or not. */
+static void heap_stats(size_t *used, size_t *total, size_t *blocks) {
+    size_t u = 0, t = 0, n = 0;
+    for (struct heap_block *b = heap_head; b; b = b->next) {
+        t += sizeof(struct heap_block) + b->size;
+        if (!b->free) {
+            u += sizeof(struct heap_block) + b->size;
+        }
+        n++;
+    }
+    *used = u;
+    *total = t;
+    *blocks = n;
+}
+
+/* Boot self-test: allocate a spread of sizes, write a pattern
+ * into each, read it back, free everything, and check that a
+ * zero-size ask and an oversize ask both return NULL. Returns
+ * 1 if every check passed. */
+static int heap_self_test(void) {
+    void *a = kmalloc(16);
+    void *b = kmalloc(100);
+    void *c = kmalloc(1024);
+    void *d = kmalloc(4000);
+    if (!a || !b || !c || !d) {
+        return 0;
+    }
+    for (size_t i = 0; i < 16; i++) ((uint8_t *)a)[i] = (uint8_t)(0xA0 + i);
+    for (size_t i = 0; i < 100; i++) ((uint8_t *)b)[i] = (uint8_t)i;
+    for (size_t i = 0; i < 1024; i++) ((uint8_t *)c)[i] = (uint8_t)(i & 0xFF);
+    for (size_t i = 0; i < 4000; i++) ((uint8_t *)d)[i] = (uint8_t)(0xFF - (i & 0xFF));
+    for (size_t i = 0; i < 16; i++) if (((uint8_t *)a)[i] != (uint8_t)(0xA0 + i)) return 0;
+    for (size_t i = 0; i < 100; i++) if (((uint8_t *)b)[i] != (uint8_t)i) return 0;
+    for (size_t i = 0; i < 1024; i++) if (((uint8_t *)c)[i] != (uint8_t)(i & 0xFF)) return 0;
+    for (size_t i = 0; i < 4000; i++) if (((uint8_t *)d)[i] != (uint8_t)(0xFF - (i & 0xFF))) return 0;
+    kfree(a);
+    kfree(b);
+    kfree(c);
+    kfree(d);
+    if (kmalloc(0) != NULL) {
+        return 0;
+    }
+    if (kmalloc(HEAP_MAX_ALLOC + 1) != NULL) {
+        return 0;
+    }
+    /* freeing NULL and freeing twice must be safe */
+    kfree(NULL);
+    void *e = kmalloc(32);
+    if (!e) {
+        return 0;
+    }
+    kfree(e);
+    kfree(e);
+    return 1;
+}
+
 /* ---------- the shell ---------- */
 
 #define SHELL_BUF 128
@@ -461,37 +666,158 @@ static void shell_prompt(void) {
     kprint("dolo> ", VGA_GOLD);
 }
 
-static void shell_exec(const char *cmd) {
+/* `heaptest` — the thorough heap workout, run from the shell.
+ * 1. Allocate a spread of sizes, write patterns, verify, free.
+ * 2. Exhaustion: allocate 2 KB blocks until kmalloc returns
+ *    NULL. That must happen (not hang), and only after a lot
+ *    of blocks (the heap really grows).
+ * 3. Verify every block's marker bytes, free them all.
+ * 4. Leak check: after freeing everything the heap must be
+ *    fully free (used == 0) and every page must be accounted
+ *    for — pages free in the PMM plus pages the heap owns must
+ *    equal the total page count.
+ * Prints "heap test OK" or "heap test FAILED: <reason>".
+ */
+#define HEAPTEST_MAX_BLOCKS 10000
+static void *heaptest_ptrs[HEAPTEST_MAX_BLOCKS];  /* 80 KB in .bss */
+
+static void shell_heaptest(void) {
+    void *a = kmalloc(16);
+    void *b = kmalloc(100);
+    void *c = kmalloc(1024);
+    void *d = kmalloc(4000);
+    if (!a || !b || !c || !d) {
+        kprintln("heap test FAILED: pattern alloc returned NULL", VGA_GOLD);
+        return;
+    }
+    for (size_t i = 0; i < 16; i++) ((uint8_t *)a)[i] = (uint8_t)(0xA0 + i);
+    for (size_t i = 0; i < 100; i++) ((uint8_t *)b)[i] = (uint8_t)i;
+    for (size_t i = 0; i < 1024; i++) ((uint8_t *)c)[i] = (uint8_t)(i & 0xFF);
+    for (size_t i = 0; i < 4000; i++) ((uint8_t *)d)[i] = (uint8_t)(0xFF - (i & 0xFF));
+    for (size_t i = 0; i < 16; i++) if (((uint8_t *)a)[i] != (uint8_t)(0xA0 + i)) { kprintln("heap test FAILED: pattern a", VGA_GOLD); return; }
+    for (size_t i = 0; i < 100; i++) if (((uint8_t *)b)[i] != (uint8_t)i) { kprintln("heap test FAILED: pattern b", VGA_GOLD); return; }
+    for (size_t i = 0; i < 1024; i++) if (((uint8_t *)c)[i] != (uint8_t)(i & 0xFF)) { kprintln("heap test FAILED: pattern c", VGA_GOLD); return; }
+    for (size_t i = 0; i < 4000; i++) if (((uint8_t *)d)[i] != (uint8_t)(0xFF - (i & 0xFF))) { kprintln("heap test FAILED: pattern d", VGA_GOLD); return; }
+    kfree(a);
+    kfree(b);
+    kfree(c);
+    kfree(d);
+
+    size_t n = 0;
+    void *p;
+    while (n < HEAPTEST_MAX_BLOCKS && (p = kmalloc(2048)) != NULL) {
+        heaptest_ptrs[n++] = p;
+        ((uint8_t *)p)[0] = 0xAA;
+        ((uint8_t *)p)[2047] = 0x55;
+    }
+    if (n < 100) {
+        kprintln("heap test FAILED: heap exhausted too early", VGA_GOLD);
+        for (size_t i = 0; i < n; i++) kfree(heaptest_ptrs[i]);
+        return;
+    }
+    if (n >= HEAPTEST_MAX_BLOCKS) {
+        kprintln("heap test FAILED: pointer array full, not exhausted", VGA_GOLD);
+        for (size_t i = 0; i < n; i++) kfree(heaptest_ptrs[i]);
+        return;
+    }
+    for (size_t i = 0; i < n; i++) {
+        if (((uint8_t *)heaptest_ptrs[i])[0] != 0xAA ||
+            ((uint8_t *)heaptest_ptrs[i])[2047] != 0x55) {
+            kprintln("heap test FAILED: block corrupted", VGA_GOLD);
+            for (size_t j = 0; j < n; j++) kfree(heaptest_ptrs[j]);
+            return;
+        }
+    }
+    for (size_t i = 0; i < n; i++) {
+        kfree(heaptest_ptrs[i]);
+    }
+    size_t hu, ht, hb;
+    heap_stats(&hu, &ht, &hb);
+    (void)hb;
+    if (hu != 0) {
+        kprintln("heap test FAILED: heap not fully freed", VGA_GOLD);
+        return;
+    }
+    if (pmm_free_count() + heap_pages != pmm_pages) {
+        kprintln("heap test FAILED: page accounting off", VGA_GOLD);
+        return;
+    }
+    kprint("heap test OK: ", VGA_GREY);
+    kprint_num(n, VGA_GREY);
+    kprintln(" blocks to exhaustion, all freed", VGA_GREY);
+}
+
+static void shell_exec(const char *line) {
+    /* Split the line into a command (first word) and its args
+     * (everything after the first space). Commands that take no
+     * arguments ignore the args; `echo` prints them. */
+    char cmd[SHELL_BUF];
+    const char *args = "";
+    int i = 0;
+    while (line[i] && line[i] != ' ' && i < SHELL_BUF - 1) {
+        cmd[i] = line[i];
+        i++;
+    }
+    cmd[i] = '\0';
+    int j = i;
+    while (line[j] == ' ') {
+        j++;
+    }
+    args = line + j;
     if (cmd[0] == '\0') {
         return;   /* empty line — just a fresh prompt */
     }
     if (streq(cmd, "help")) {
         kprintln("Commands:", VGA_GREY);
-        kprintln("  help  - show this list", VGA_GREY);
-        kprintln("  about - what DoloOS is", VGA_GREY);
-        kprintln("  ver   - show the version", VGA_GREY);
-        kprintln("  mem   - show memory (page-frame allocator)", VGA_GREY);
-        kprintln("  clear - clear the screen", VGA_GREY);
+        kprintln("  help     - show this list", VGA_GREY);
+        kprintln("  about    - what DoloOS is", VGA_GREY);
+        kprintln("  ver      - show the version", VGA_GREY);
+        kprintln("  mem      - show memory (pages + heap)", VGA_GREY);
+        kprintln("  echo ... - print the words after echo", VGA_GREY);
+        kprintln("  uptime   - seconds since boot (PIT timer)", VGA_GREY);
+        kprintln("  heaptest - exercise the heap allocator", VGA_GREY);
+        kprintln("  clear    - clear the screen", VGA_GREY);
     } else if (streq(cmd, "about")) {
         kprintln("DoloOS is a real operating system kernel, built", VGA_GREY);
         kprintln("from scratch by Wesley Robinson (Dolo45). No", VGA_GREY);
         kprintln("Linux, no Windows underneath - this code IS the", VGA_GREY);
-        kprintln("operating system. v0.2 adds a keyboard driver", VGA_GREY);
-        kprintln("and this shell. Create Nothing But Bangas.", VGA_GOLD);
+        kprintln("operating system. v0.3 adds a 16 MB memory map,", VGA_GREY);
+        kprintln("a heap (malloc), and a timer. Create Nothing", VGA_GREY);
+        kprintln("But Bangas.", VGA_GOLD);
     } else if (streq(cmd, "ver")) {
-        kprintln("DoloOS v0.2 - kernel 0.2, shell 1.0", VGA_GREY);
+        kprintln("DoloOS v0.3 - kernel 0.3, shell 2.0", VGA_GREY);
     } else if (streq(cmd, "mem")) {
         kprint("Memory: ", VGA_GREY);
         kprint_num(pmm_free_count(), VGA_GREY);
         kprint(" of ", VGA_GREY);
         kprint_num(pmm_pages, VGA_GREY);
         kprintln(" pages free (4 KB each)", VGA_GREY);
+        size_t hu, ht, hb;
+        heap_stats(&hu, &ht, &hb);
+        kprint("Heap: ", VGA_GREY);
+        kprint_num(hu / 1024, VGA_GREY);
+        kprint(" KB used / ", VGA_GREY);
+        kprint_num(ht / 1024, VGA_GREY);
+        kprint(" KB total (", VGA_GREY);
+        kprint_num(hb, VGA_GREY);
+        kprintln(" blocks)", VGA_GREY);
+    } else if (streq(cmd, "echo")) {
+        kprintln(args, VGA_GREY);
+    } else if (streq(cmd, "uptime")) {
+        uint64_t t = pit_ticks;
+        kprint("uptime: ", VGA_GREY);
+        kprint_num(t / PIT_HZ, VGA_GREY);
+        kprint(" seconds (", VGA_GREY);
+        kprint_num(t, VGA_GREY);
+        kprintln(" ticks)", VGA_GREY);
+    } else if (streq(cmd, "heaptest")) {
+        shell_heaptest();
     } else if (streq(cmd, "clear")) {
         vga_clear();
         serial_puts("[screen cleared]\n");
     } else {
         kprint("unknown command: ", VGA_GREY);
-        kprintln(cmd, VGA_GREY);
+        kprintln(line, VGA_GREY);
         kprintln("Try 'help'.", VGA_GREY);
     }
 }
@@ -541,12 +867,12 @@ void kernel_main(void) {
     serial_init();
 
     /* the screen gets color, the serial log gets the same words */
-    vga_puts("DoloOS v0.2\n", VGA_GOLD);
+    vga_puts("DoloOS v0.3\n", VGA_GOLD);
     vga_puts("Create Nothing But Bangas\n", VGA_GREY);
-    vga_puts("Kernel up. v0.2 - it boots and types.\n", VGA_GREY);
-    serial_puts("DoloOS v0.2\n");
+    vga_puts("Kernel up. v0.3 - it boots, types, and remembers.\n", VGA_GREY);
+    serial_puts("DoloOS v0.3\n");
     serial_puts("Create Nothing But Bangas\n");
-    serial_puts("Kernel up. v0.2 - it boots and types.\n");
+    serial_puts("Kernel up. v0.3 - it boots, types, and remembers.\n");
 
     /* memory: allocator up, then a quick self-test — grab a page,
      * write both ends of it, read them back, give it back. */
@@ -565,10 +891,26 @@ void kernel_main(void) {
     kprint(" pages, self-test ", VGA_GREY);
     kprintln(mem_ok ? "OK" : "FAILED", mem_ok ? VGA_GREY : VGA_GOLD);
 
-    /* interrupts: table up, PIC remapped, keyboard unmasked,
-     * then turn interrupts on for real. */
+    /* map test: the top page of the 16 MB region must be readable
+     * and writable. If boot.S had only mapped 2 MB, this write
+     * would fault — so this line is the proof the map grew. */
+    volatile uint8_t *top = (uint8_t *)(PMM_END - PMM_PAGE);
+    top[0] = 0xD0;
+    top[PMM_PAGE - 1] = 0x45;
+    int map_ok = (top[0] == 0xD0 && top[PMM_PAGE - 1] == 0x45);
+    kprint("map: 16 MB, high page ", VGA_GREY);
+    kprintln(map_ok ? "OK" : "FAILED", map_ok ? VGA_GREY : VGA_GOLD);
+
+    /* heap: self-test at boot (alloc/verify/free, NULL checks). */
+    int heap_ok = heap_self_test();
+    kprint("heap: self-test ", VGA_GREY);
+    kprintln(heap_ok ? "OK" : "FAILED", heap_ok ? VGA_GREY : VGA_GOLD);
+
+    /* interrupts: table up, PIC remapped, timer started, then
+     * turn interrupts on for real. */
     idt_init();
     pic_remap();
+    pit_init();
     __asm__ volatile ("sti");
 
     kprintln("Type 'help' and press Enter.", VGA_GREY);

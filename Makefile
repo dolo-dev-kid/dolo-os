@@ -1,4 +1,4 @@
-# DoloOS v0.2 — Makefile
+# DoloOS v0.3 — Makefile
 #
 #   make        build the kernel (doloos.kernel)
 #   make iso    build a bootable ISO (doloos.iso) with GRUB
@@ -51,7 +51,7 @@ run: iso
 
 # Full shell test: scripted keystrokes through the QEMU monitor.
 test: iso
-	python3 boot-test-v02.py
+	python3 boot-test-v03.py
 
 clean:
 	rm -rf *.o $(KERNEL) $(ISO) iso boot.log screen.ppm screen.png

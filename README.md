@@ -1,11 +1,12 @@
-# DoloOS v0.2
+# DoloOS v0.3
 
 A real operating system kernel — small, but real. It boots on a virtual
-computer (QEMU), prints to the screen, **and now it talks back**: type
-on the keyboard and a shell answers. No Linux underneath it, no
-Windows, nothing. This code *is* the operating system.
+computer (QEMU), prints to the screen, talks back through a shell,
+**and now it remembers**: a heap (`malloc`/`free`) and a clock that
+ticks 100 times a second. No Linux underneath it, no Windows, nothing.
+This code *is* the operating system.
 
-> **DoloOS v0.2**
+> **DoloOS v0.3**
 > **Create Nothing But Bangas**
 
 ---
@@ -22,9 +23,10 @@ that runs when a computer turns on. Its job is to:
 
 Everything else — your desktop, your apps, your music — sits on top of
 the kernel. Windows, Linux, macOS and Android are all kernels plus a
-huge pile of programs built on top of them. DoloOS v0.2 is the second
-step: a kernel that boots, prints, **and listens to the keyboard**.
-That's how every OS starts.
+huge pile of programs built on top of them. DoloOS v0.3 is the third
+step: a kernel that boots, prints, listens to the keyboard, **remembers
+things in a heap, and knows time is passing**. That's how every OS
+starts.
 
 ---
 
@@ -48,14 +50,16 @@ Power on
    at address 1 MB and jumps to it.
 3. **boot.S** (assembly) takes over. The CPU is still in 32-bit mode,
    so this file switches it into 64-bit "long mode": it builds page
-   tables (the CPU's map of memory), turns on paging, loads a 64-bit
-   segment table (GDT), and jumps to `kernel_main()`. It also carries
-   the interrupt stubs the keyboard handler needs.
+   tables (the CPU's map of memory — the first 16 MB, eight 2 MB
+   huge pages), turns on paging, loads a 64-bit segment table (GDT),
+   and jumps to `kernel_main()`. It also carries the interrupt stubs
+   the timer and keyboard handlers need.
 4. **kernel.c** (C) runs. It sets up the interrupt table (IDT) and
-   remaps the interrupt controller (PIC) so the keyboard's interrupt
-   (IRQ1) reaches the kernel, starts a page-frame allocator, prints
-   the banner, and then becomes the shell: a `dolo> ` prompt that
-   reads what you type and runs commands.
+   remaps the interrupt controller (PIC) so the timer (IRQ0) and the
+   keyboard (IRQ1) reach the kernel, starts a page-frame allocator
+   and a heap on top of it, starts the timer, prints the banner,
+   and then becomes the shell: a `dolo> ` prompt that reads what
+   you type and runs commands.
 
 ---
 
@@ -64,23 +68,29 @@ Power on
 Boot it and you'll see:
 
 ```
-DoloOS v0.2
+DoloOS v0.3
 Create Nothing But Bangas
-Kernel up. v0.2 - it boots and types.
-memory: 245 pages, self-test OK
+Kernel up. v0.3 - it boots, types, and remembers.
+memory: 3809 pages, self-test OK
+map: 16 MB, high page OK
+heap: self-test OK
 Type 'help' and press Enter.
 dolo>
 ```
 
 Type a command and press Enter. The shell echoes what you type as
-you type it.
+you type it. Commands take arguments now — `echo` prints whatever
+you type after it.
 
 | Command | What it does |
 |---|---|
 | `help` | Lists all the commands. |
 | `about` | What DoloOS is and who built it. |
-| `ver` | Prints the version (`DoloOS v0.2 - kernel 0.2, shell 1.0`). |
-| `mem` | Shows memory: how many 4 KB pages the page-frame allocator has free, out of how many it owns. |
+| `ver` | Prints the version (`DoloOS v0.3 - kernel 0.3, shell 2.0`). |
+| `mem` | Shows memory: how many 4 KB pages the page-frame allocator has free, out of how many it owns — plus heap usage (KB used / KB total, block count). |
+| `echo ...` | Prints the words after `echo` back at you. |
+| `uptime` | Seconds since boot, and the raw timer tick count (`uptime: 12 seconds (1234 ticks)`). |
+| `heaptest` | Exercises the heap: allocates a spread of sizes, checks the data, allocates 2 KB blocks until the heap is full, checks them all, frees everything, and verifies nothing leaked. Prints `heap test OK` or `heap test FAILED: <reason>`. |
 | `clear` | Clears the screen (and notes it in the serial log). |
 
 Anything else gets `unknown command: <what you typed>` and a hint to
@@ -120,20 +130,51 @@ input yet.
 
 ---
 
-## Memory management, started
+## Memory management
 
-v0.2 also starts memory management: a **page-frame allocator**. The
-kernel hands out memory in 4 KB pages. The allocator owns the free
-memory between the end of the kernel image and the top of the 2 MB
-identity map — about 1 MB, 245 pages on this build — and tracks each
-page with one bit in a bitmap (0 = free, 1 = used). At boot it runs a
-self-test: grab a page, write both ends of it, read them back, give
-it back. `mem` shows how many pages are free.
+v0.3 grows memory management a lot. The **page-frame allocator**
+hands out memory in 4 KB pages. It owns the free memory from the
+end of the kernel image to the top of the 16 MB identity map —
+about 15 MB, roughly 3,809 pages on this build (v0.2 owned 245) —
+and tracks each page with one bit in a bitmap (0 = free, 1 = used).
+At boot it runs a self-test: grab a page, write both ends of it,
+read them back, give it back. `mem` shows how many pages are free.
 
-There is no heap yet (`malloc` for the kernel) — nothing in the
-kernel calls `pmm_alloc()` to build structures on top of the
-allocator. That is v0.3's job, along with growing the memory map
-past 2 MB (see "Known issue" below).
+The map itself is the fix v0.3 was built around: the kernel now
+identity-maps the first 16 MB with eight 2 MB huge pages, and at
+boot it proves it by writing to the very top page (15 MB in) and
+reading it back — `map: 16 MB, high page OK`. See "Known issue"
+below for what was wrong and how it was found.
+
+### The heap — `kmalloc` / `kfree`
+
+On top of the allocator sits a **heap**: the kernel's `malloc`.
+`kmalloc(size)` finds a free block big enough (first-fit), splits
+it if there's room left over, and grows the heap by a whole page
+when nothing fits. `kfree(ptr)` gives a block back and merges it
+with any free neighbors, so the heap doesn't fragment itself to
+death. A bad pointer (wrong magic, or already freed) is ignored
+instead of corrupting the heap.
+
+Limits, stated plainly: one call can ask for at most 4,064 bytes —
+a bigger ask returns NULL, because a block never spans two pages.
+Pages the heap takes are never given back to the page allocator;
+they stay owned by the heap. `mem` shows heap usage
+(`Heap: 0 KB used / 8 KB total (1 blocks)` right after boot),
+and `heaptest` exercises the whole thing, including running the
+heap dry (exhaustion must return NULL, never hang) and verifying
+nothing leaked afterward.
+
+### The clock — the PIT timer
+
+The kernel now knows time passes. The 8254 PIT (Programmable
+Interval Timer) is programmed for ~100 ticks per second and wired
+to IRQ0. Every tick bumps a counter; `uptime` reads it
+(`uptime: 12 seconds (1234 ticks)`). The handler does nothing else,
+so a tick can never catch the kernel mid-print. The real rate is
+99.998 Hz (divisor 11932 out of the 1,193,182 Hz base clock), so
+`uptime` drifts about a second every 14 hours — good enough for
+v0.3.
 
 ---
 
@@ -141,12 +182,14 @@ past 2 MB (see "Known issue" below).
 
 | File | What it does |
 |---|---|
-| `boot.S` | Multiboot2 header + the assembly that switches the CPU from 32-bit to 64-bit long mode. Also checks the CPU can actually do 64-bit, prints a red error to the screen if anything is wrong, and carries the interrupt stubs (`irq1_stub` for the keyboard, `isr_ignore` for everything else). |
-| `kernel.c` | The kernel itself. VGA + serial printing, the IDT and PIC setup, the PS/2 keyboard driver (scancode → ASCII, Shift/Caps Lock/Backspace/Enter), the shell (`dolo> `, help/about/ver/mem/clear), and the page-frame allocator. |
+| `boot.S` | Multiboot2 header + the assembly that switches the CPU from 32-bit to 64-bit long mode. Also checks the CPU can actually do 64-bit, prints a red error to the screen if anything is wrong, builds the 16 MB page map, and carries the interrupt stubs (`irq0_stub` for the timer, `irq1_stub` for the keyboard, `isr_ignore` for everything else). |
+| `kernel.c` | The kernel itself. VGA + serial printing, the IDT and PIC setup, the PIT timer (IRQ0), the PS/2 keyboard driver (scancode → ASCII, Shift/Caps Lock/Backspace/Enter), the shell (`dolo> `, help/about/ver/mem/echo/uptime/heaptest/clear), the page-frame allocator, and the heap (`kmalloc`/`kfree`). |
 | `linker.ld` | Tells the linker where everything goes in memory: kernel at 1 MB, multiboot header first, code separate from data. Also defines `kernel_end`, the first address past the kernel, which the allocator uses. |
 | `Makefile` | Builds it all. `make` = build the kernel, `make iso` = make a bootable ISO, `make run` = boot it in QEMU and show the log, `make test` = boot it in QEMU and drive the keyboard automatically (see below). |
-| `grub.cfg` | GRUB's menu: one entry, "DoloOS v0.2", that loads the kernel with multiboot2. |
-| `boot-test-v02.py` | The automated test: boots QEMU, types `help`, `about`, `ver`, `mem`, `clear`, a backspace test and an unknown command through the QEMU monitor's `sendkey`, then checks the serial log and the screen dump. 13 checks, all must pass. |
+| `grub.cfg` | GRUB's menu: one entry, "DoloOS v0.3", that loads the kernel with multiboot2. |
+| `boot-test-v03.py` | The automated test: boots QEMU, types `help`, `about`, `ver`, `mem`, `echo`, `uptime` (twice), `heaptest`, `clear`, a backspace test and an unknown command through the QEMU monitor's `sendkey`, then checks the serial log and the screen dump. 21 checks, all must pass. |
+| `repro-v02-fault.py` | Proves the v0.2 triple fault's root cause: rebuilds the buggy 4-byte-stride P2 fill in a temp dir, boots it in QEMU with `-d int`, and checks the fault signature matches v0.2's exactly (`#PF`, CR2 `0x80000011`, at the `lgdt`, reset loop). 4 checks, all must pass. |
+| `boot-test-v02.py` | The v0.2 test, kept for history. It checks v0.2 strings, so it fails against v0.3 — v03 supersedes it. |
 | `doloos.iso` | The bootable disk image `make iso` produces. This is what QEMU (or a real computer) boots from. |
 | `boot.log` | Proof it booted — everything the kernel printed to the serial port, saved to a file by QEMU. |
 | `screen.png` | Proof of what the screen looked like — a VGA screendump from the test run. |
@@ -184,10 +227,12 @@ That boots the ISO in QEMU with no window and saves what the kernel
 prints to `boot.log`. You should see:
 
 ```
-DoloOS v0.2
+DoloOS v0.3
 Create Nothing But Bangas
-Kernel up. v0.2 - it boots and types.
-memory: 245 pages, self-test OK
+Kernel up. v0.3 - it boots, types, and remembers.
+memory: 3809 pages, self-test OK
+map: 16 MB, high page OK
+heap: self-test OK
 Type 'help' and press Enter.
 dolo>
 ```
@@ -225,7 +270,7 @@ echo "sendkey p" | socat - unix:/tmp/mon.sock
 echo "sendkey ret" | socat - unix:/tmp/mon.sock
 ```
 
-`boot-test-v02.py` does exactly this, automatically, and checks the
+`boot-test-v03.py` does exactly this, automatically, and checks the
 results — that's what `make test` runs.
 
 ### Run the automated test
@@ -234,10 +279,11 @@ results — that's what `make test` runs.
 make test
 ```
 
-It boots QEMU, types `help`, `about`, `ver`, `mem`, `clear`, a
-backspace test (`helx` + backspace + `p` → `help`) and an unknown
-command (`xyzzy`), then checks the serial log and the screen dump.
-All 13 checks must pass. On this machine they do:
+It boots QEMU, types `help`, `about`, `ver`, `mem`, `echo hello dolo`,
+`uptime` (twice, with a gap — the tick count must increase), `heaptest`,
+`clear`, a backspace test (`helx` + backspace + `p` → `help`) and an
+unknown command (`xyzzy`), then checks the serial log and the screen
+dump. All 21 checks must pass. On this machine they do:
 
 ```
 PASS - banner version
@@ -246,50 +292,70 @@ PASS - memory self-test
 PASS - help hint
 PASS - shell prompt
 PASS - help output
-PASS - help lists clear
+PASS - help lists new commands
 PASS - about output
 PASS - ver output
 PASS - mem output
 PASS - clear ran
 PASS - unknown command
 PASS - help ran twice (backspace test)
+PASS - map 16 MB (page count >= 3000)
+PASS - map high page OK
+PASS - heap self-test OK
+PASS - mem shows heap
+PASS - echo output
+PASS - uptime output
+PASS - uptime ticks increase
+PASS - heaptest OK
 ```
 
 (On a real computer you could burn the ISO to a USB stick and boot it
-for real — v0.2 only prints and reads the keyboard, so it's safe to
+for real — v0.3 only prints and reads the keyboard, so it's safe to
 try, but save that for later.)
 
 ---
 
-## Known issue — the 16 MB memory map (deferred to v0.3)
+## Known issue — the 16 MB memory map (RESOLVED in v0.3)
 
 The plan for v0.2 was to identity-map the first 16 MB with eight
 2 MB huge pages in the P2 table, so the allocator could own 2–16 MB.
-That map **triple-faults**: QEMU resets in a loop as soon as paging
-is turned on. What was established while debugging it:
+That map **triple-faulted**: QEMU reset in a loop as soon as paging
+was turned on. v0.3 found and fixed it. The root cause:
 
-- The page tables are correct — verified byte-for-byte in the QEMU
-  monitor (`xp` on physical memory): P4[0] → P3, P3[0] → P2,
-  P2[0..7] = `0x83, 0x200083, … 0xE00083`.
-- The GDT pointer and the registers (CR0/CR3/CR4/EFER) are correct.
-- Mapping only P2[0] (2 MB) boots fine. Adding P2[1] alone —
-  mapping just 2–4 MB — already faults.
-- The fault is a page fault (`#PF`, error 0) at the first
-  instruction after `mov %rax, %cr0` turns paging on, whatever
-  that instruction is, with CR2 = `0x80000011` (which is also the
-  value just written to CR0). The faulting linear address
-  `0x80000011` fails its page walk at P3[2], which is not present.
-- The fault is not the `lgdt`, not the `loop` that fills P2, and
-  not a bad GDT pointer — all three were ruled out by bisecting
-  (ECX = 1 vs 2 vs 8) and by single-stepping with QEMU's GDB stub.
+**The P2 fill loop stepped 4 bytes per entry instead of 8.** Each
+P2 entry is 8 bytes, but the v0.2 experiment wrote them with
+32-bit stores at a 4-byte stride, so the eight addresses packed
+into the low dwords of four entries — and the address meant for
+P2[1] landed in P2[0]'s *high* dword. P2[0] became
+`0x00200083_00000083`, which maps 0–2 MB to a physical address
+around `0x20008300000000`, far beyond any real RAM. The v0.2 notes
+recorded the page tables as "verified correct", but that check read
+them back from the QEMU monitor as 32-bit words, which only shows
+the low dword of each 64-bit entry — the corruption was invisible
+to it.
 
-The root cause is still unidentified, so v0.2 ships with the
-known-good 2 MB map and the allocator owns the free memory below
-2 MB instead. v0.3's job is to find the cause (candidates: the
-long-mode transition's interaction with the extra mappings, or a
-QEMU/SeaBIOS quirk) and grow the map — the allocator code already
-takes its region from `kernel_end` to `PMM_END`, so only the map
-and one constant need to change.
+The full chain, once paging turns on (`mov %cr0`):
+
+1. The fetch of the next instruction (`lgdt`) goes through the
+   corrupted P2[0] to a nonexistent physical address. QEMU returns
+   zeros for that read.
+2. Zeros decode as `add [eax], al` — a read-modify-write through
+   EAX. EAX still holds the CR0 value just written, `0x80000011`.
+3. The read from linear `0x80000011` walks P4[0] → P3, and P3[2]
+   (covering `0x80000000`) is not present → **#PF, error 0,
+   CR2 = `0x80000011`** — the faulting address is the CR0 value
+   itself, which is why it looked so strange.
+4. No IDT is set up yet (we're still in boot.S), so the #PF
+   double-faults and triple-faults, and QEMU resets in a loop.
+
+**Proof:** `repro-v02-fault.py` rebuilds the buggy fill and gets
+the exact same signature — `#PF` error 0, CR2 `0x80000011`,
+EAX `0x80000011`, at the `lgdt` (EIP `0x100096`), in a reset loop
+(12 CPU resets in 6 seconds). The fix is the 8-byte stride in
+`boot.S` (each entry written as two explicit 32-bit stores, low
+dword then high dword = 0), and the v0.3 test proves the map by
+writing to the top page of the 16 MB region and reading it back
+(`map: 16 MB, high page OK`).
 
 ---
 
@@ -300,11 +366,12 @@ driver), a shell (`help`, `about`, `ver`, `mem`, `clear`), and the
 start of memory management (a page-frame allocator). All 13
 automated test checks pass.
 
-**v0.3 — more memory, more useful.**
-- Find and fix the 16 MB map fault (see "Known issue" above), then
-  grow the allocator to own 2–16 MB.
-- A heap (`malloc`/`free` for the kernel) built on the allocator.
-- A clock/timer (the PIT), so the kernel knows time passes.
+**v0.3 — more memory, more useful. DONE.** The 16 MB map fault
+found and fixed (see "Known issue" below), the allocator grown to
+own 2–16 MB (~3,809 pages), a heap (`kmalloc`/`kfree`) built on
+the allocator, a clock/timer (the PIT, `uptime`), and a bigger
+shell (`echo`, `uptime`, `heaptest`, argument parsing). All 21
+automated test checks pass — the 13 v0.2 checks plus 8 new ones.
 
 **Later:** reading files from disk, loading and running separate
 programs, and eventually a graphical screen instead of text. Every

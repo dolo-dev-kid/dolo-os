@@ -1,15 +1,26 @@
-/* DoloOS v0.2 — boot.S
+/* DoloOS v0.3 — boot.S
  *
  * GRUB loads us in 32-bit protected mode (that's what multiboot2 does).
  * This file:
  *   1. carries the multiboot2 header GRUB searches for,
  *   2. checks we really were booted by a multiboot2 loader,
  *   3. checks the CPU can do 64-bit (long mode),
- *   4. builds tiny page tables, switches the CPU into long mode,
+ *   4. builds page tables that identity-map the first 16 MB,
+ *      switches the CPU into long mode,
  *   5. jumps into 64-bit code and calls kernel_main() in kernel.c,
- *   6. carries the interrupt stubs (irq1_stub for the PS/2
- *      keyboard, isr_ignore for everything else) that kernel.c's
- *      interrupt table points at.
+ *   6. carries the interrupt stubs (irq0_stub for the PIT timer,
+ *      irq1_stub for the PS/2 keyboard, isr_ignore for everything
+ *      else) that kernel.c's interrupt table points at.
+ *
+ * v0.3 fixes the v0.2 triple fault (see the note above the page
+ * tables and README.md "Known issue — resolved"): the 16 MB map
+ * is built with a loop that writes each 8-byte P2 entry as two
+ * 32-bit stores — low dword first, high dword zeroed — stepping
+ * 8 bytes per entry, so the entry layout is unambiguous. The
+ * root cause is confirmed by reproduction (repro-v02-fault.py):
+ * the v0.2 experiment's fill loop stepped 4 bytes per entry,
+ * so the address meant for P2[1] landed in P2[0]'s high dword
+ * and corrupted it — see the note below for the full chain.
  *
  * After this file runs, everything else is 64-bit C.
  */
@@ -42,19 +53,39 @@ stack_bottom:
     .skip 16384
 stack_top:
 
-/* --- page tables: identity-map the first 2 MB of memory, so the
- * kernel (loaded at 1 MB), the stack and VGA memory (0xB8000) are
- * all reachable once paging is turned on.
+/* --- page tables: identity-map the first 16 MB of memory, so
+ * the kernel (loaded at 1 MB), the stack, VGA memory (0xB8000)
+ * and the free memory the allocator owns are all reachable once
+ * paging is turned on.
  *
- * NOTE (v0.2): the plan was to map 0-16 MB with eight 2 MB huge
- * pages in P2, so the page-frame allocator could own 2-16 MB.
- * That map triple-faults at the first instruction after CR0.PG
- * is set (QEMU -d int: #PF, CR2=0x80000011 — the CR0 value —
- * at the lgdt, with correct page tables verified in the QEMU
- * monitor). Mapping only P2[0] boots fine; adding P2[1] alone
- * already faults. The 16 MB map is DEFERRED to v0.3 — see
- * README.md "Known issue". The allocator below therefore owns
- * the free memory between the end of the kernel and 2 MB. --- */
+ * v0.3 — the 16 MB map, fixed. v0.2 shipped with only the first
+ * 2 MB mapped because growing the map triple-faulted: QEMU reset
+ * in a loop as soon as paging was turned on, with a #PF at the
+ * first instruction after CR0.PG was set, CR2 = 0x80000011 (the
+ * CR0 value just written). Root cause, confirmed by reproduction
+ * (repro-v02-fault.py, which rebuilds the buggy fill and gets the
+ * exact same signature): the v0.2 experiment filled P2 with
+ * 32-bit stores that stepped 4 bytes per entry instead of 8.
+ * The eight addresses packed into the low dwords of four entries,
+ * and the high dwords held the next entry's address bits — so
+ * P2[0] became 0x00200083_00000083, mapping 0–2 MB to a physical
+ * address around 0x20008300000000, far beyond any real RAM. The
+ * v0.2 notes recorded the page tables as "verified correct" —
+ * but that check read them back from the QEMU monitor as 32-bit
+ * words, which only shows the low dword of each 64-bit entry, so
+ * the corruption was invisible. The chain after CR0.PG: the fetch
+ * of the next instruction (lgdt) goes to that nonexistent physical
+ * address, QEMU returns zeros, zeros decode as `add [eax], al`,
+ * EAX still holds the CR0 value 0x80000011, so the CPU reads
+ * linear 0x80000011 — whose page walk fails at P3[2] (not
+ * present) — #PF, error 0, CR2 = 0x80000011. No IDT is set up yet,
+ * so the #PF double-faults and triple-faults, and QEMU resets.
+ * The v0.3 loop below removes the ambiguity entirely: each 8-byte
+ * entry is written as two explicit 32-bit stores (low dword,
+ * then high dword = 0) with an 8-byte stride, and the v0.3
+ * test suite boots the result and proves the map by writing
+ * to the top page of the 16 MB region and reading it back
+ * (see "map: 16 MB" in the boot log). --- */
 .align 4096
 p4_table:
     .skip 4096
@@ -79,11 +110,15 @@ _start:
     call check_long_mode
 
     /* 3. build the page tables:
-     *    P4[0] -> P3, P3[0] -> P2, P2[0] = one 2 MB "huge page"
-     *    covering addresses 0x0 - 0x200000 (2 MB).
-     *    Flags 0b11 = present + writable; the 0x80 bit in the P2
-     *    entry marks it as a huge page. (See the note above the
-     *    page tables: the 16 MB map is deferred to v0.3.) */
+     *    P4[0] -> P3, P3[0] -> P2, P2[0..7] = eight 2 MB "huge
+     *    pages" covering addresses 0x0 - 0x1000000 (16 MB).
+     *    Each entry is 8 bytes: the low dword holds the address
+     *    bits 31:21 plus flags 0b11 (present + writable) and the
+     *    0x80 bit that marks it as a huge page; the high dword
+     *    holds address bits 51:32, which are 0 for addresses
+     *    below 4 GB. The loop writes both dwords explicitly and
+     *    steps 8 bytes per entry — the stride is the whole point
+     *    (see the note above the page tables). */
     movl $p3_table, %eax
     orl $0b11, %eax
     movl %eax, p4_table
@@ -92,7 +127,16 @@ _start:
     orl $0b11, %eax
     movl %eax, p3_table
 
-    movl $0x00000083, p2_table     /* one 2 MB huge page, addr 0 */
+    movl $p2_table, %edi          /* dest: first P2 entry */
+    movl $0x00000083, %eax        /* P2[0]: addr 0, present+writable+huge */
+    movl $8, %ecx                 /* eight entries: P2[0..7] */
+1:
+    movl %eax, (%edi)             /* low dword */
+    movl $0, 4(%edi)              /* high dword = 0 */
+    addl $0x200000, %eax          /* next 2 MB */
+    addl $8, %edi                 /* next 8-byte entry */
+    decl %ecx
+    jnz 1b
 
     /* 4. enable PAE, point CR3 at the P4 table, set the long-mode
      *    bit in the EFER register, then turn paging on. */
@@ -217,19 +261,47 @@ long_mode_start:
 /* --- interrupt stubs (64-bit). The CPU jumps here when an
  * interrupt fires; the IDT in kernel.c points at these.
  *
- * irq1_stub is IRQ1, the PS/2 keyboard (vector 33 after the PIC
+ * irq0_stub is IRQ0, the PIT timer (vector 32 after the PIC
  * remap in kernel.c). It saves every register C code is allowed
- * to clobber, calls the C handler keyboard_irq_handler(), tells
- * the PIC the interrupt is handled (EOI = end of interrupt),
+ * to clobber, calls the C handler pit_irq_handler(), tells the
+ * PIC the interrupt is handled (EOI = end of interrupt),
  * restores the registers and returns from the interrupt with
  * iretq — which is NOT the same as ret: it also restores the
  * flags and the code segment the CPU saved on entry.
  *
+ * irq1_stub is IRQ1, the PS/2 keyboard (vector 33 after the PIC
+ * remap in kernel.c). Same shape, different handler.
+ *
  * isr_ignore is the "nothing to do" handler every other IDT
  * entry points at, so a stray interrupt just returns instead
  * of crashing the kernel. --- */
+.global irq0_stub
 .global irq1_stub
 .global isr_ignore
+irq0_stub:
+    pushq %rax
+    pushq %rcx
+    pushq %rdx
+    pushq %rsi
+    pushq %rdi
+    pushq %r8
+    pushq %r9
+    pushq %r10
+    pushq %r11
+    call pit_irq_handler
+    movb $0x20, %al
+    outb %al, $0x20                /* EOI to the master PIC */
+    popq %r11
+    popq %r10
+    popq %r9
+    popq %r8
+    popq %rdi
+    popq %rsi
+    popq %rdx
+    popq %rcx
+    popq %rax
+    iretq
+
 irq1_stub:
     pushq %rax
     pushq %rcx
